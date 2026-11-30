@@ -87,14 +87,11 @@ func httpWriteError(ctx context.Context, rsp http.ResponseWriter, codec RESTCode
 }
 
 // httpWriteStatus writes cerr as a google.rpc.Status body with statusCode.
-// The body is not encoded, so the response carries no Content-Encoding:
-// RFC 9110 §8.4.1 reserves "identity" for Accept-Encoding.
 func httpWriteStatus(ctx context.Context, rsp http.ResponseWriter, codec RESTCodec, statusCode int, cerr *connect.Error) {
 	stat := grpcStatusFromError(cerr)
 
 	hdr := rsp.Header()
 	hdr.Set("Content-Type", "application/"+codec.Name())
-	hdr.Del("Content-Encoding")
 	rsp.WriteHeader(statusCode)
 	_ = codec.MarshalWrite(ctx, rsp, stat)
 }
