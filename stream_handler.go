@@ -72,9 +72,10 @@ type serverStream struct {
 	requestCompressor  connect.Compressor // nil for identity
 	responseCompressor connect.Compressor // nil for identity
 	compressWriter     io.WriteCloser     // set when the response is compressed
+	decompressor       io.ReadCloser      // open while a compressed request is read
 
-	body io.Reader // opened on the first Receive
-	done bool      // receive side exhausted
+	body    io.Reader // opened on the first Receive
+	recvErr error     // io.EOF once the body is exhausted, or the read error
 
 	sent       bool
 	headersSet bool
@@ -110,8 +111,8 @@ func (s *serverStream) committed() bool { return s.headersSet }
 // google.api.HttpBody is delivered one chunk per message, with the URL
 // fields on the first.
 func (s *serverStream) Receive(msg any) error {
-	if s.done {
-		return io.EOF
+	if s.recvErr != nil {
+		return s.recvErr
 	}
 	pmsg, ok := msg.(proto.Message)
 	if !ok {
@@ -126,23 +127,29 @@ func (s *serverStream) Receive(msg any) error {
 	fields := s.target.requestBodyFields
 	contentType := s.request.Header.Get("Content-Type")
 	if s.method.spec.StreamType&connect.StreamTypeClient == 0 {
-		s.done = true
+		s.recvErr = io.EOF
 		if fields != nil {
-			if err := decodeBody(s.request.Context(), s.body, contentType, fields, s.codec, pmsg); err != nil {
+			err := decodeBody(s.request.Context(), s.body, contentType, fields, s.codec, pmsg)
+			s.closeRequest()
+			if err != nil {
 				return s.decodeError(err)
 			}
 		}
 		return s.decodeURL(pmsg)
 	}
 	data, err := readChunk(s.body)
+	if err != nil {
+		s.closeRequest()
+	}
 	if errors.Is(err, io.EOF) {
-		s.done = true
+		s.recvErr = io.EOF
 		if !first {
 			return io.EOF
 		}
 		// An empty upload is still one message, carrying the URL fields.
 	} else if err != nil {
-		return s.decodeError(err)
+		s.recvErr = s.decodeError(err)
+		return s.recvErr
 	}
 	if err := setBodyHTTPBody(fields, pmsg, contentType, data); err != nil {
 		return s.decodeError(err)
@@ -151,6 +158,15 @@ func (s *serverStream) Receive(msg any) error {
 		return nil
 	}
 	return s.decodeURL(pmsg)
+}
+
+// closeRequest releases the request decompressor, if any. It runs on the
+// receiving goroutine once the body ends, and after Call returns.
+func (s *serverStream) closeRequest() {
+	if s.decompressor != nil {
+		_ = s.decompressor.Close()
+		s.decompressor = nil
+	}
 }
 
 // openBody asserts a rule without a body mapping got none, and otherwise
@@ -165,11 +181,12 @@ func (s *serverStream) openBody() error {
 	}
 	body := s.request.Body
 	if s.requestCompressor != nil {
-		decompressed, err := decompressBody(s.requestCompressor, body)
+		decompressor, err := s.requestCompressor.Decompress(body)
 		if err != nil {
 			return connect.Errorf(connect.CodeInvalidArgument, "decompress request: %s", err).WithCause(err)
 		}
-		body = decompressed
+		s.decompressor = decompressor
+		body = decompressor
 	}
 	if limit := s.options.maxReadBytes; limit > 0 {
 		body = http.MaxBytesReader(nil, body, limit)

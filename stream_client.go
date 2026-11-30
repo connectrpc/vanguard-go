@@ -53,16 +53,19 @@ type clientStream struct {
 	pipe           *io.PipeWriter // client-stream request body
 	compressWriter io.WriteCloser
 
-	// Receive side.
-	received bool
+	// Receive side. Receive holds receiveMu, so Close can wait out an
+	// in-flight Receive before it releases the decompressor.
+	receiveMu sync.Mutex
+	received  bool
 
-	mu        sync.Mutex
-	ready     chan struct{} // closed once response or dispatch is set
-	responded bool          // guarded by mu
-	closed    bool          // guarded by mu
-	response  *http.Response
-	rawBody   io.Closer // undecoded response body, closed by Close
-	dispatch  error
+	mu           sync.Mutex
+	ready        chan struct{} // closed once response or dispatch is set
+	responded    bool          // guarded by mu
+	closed       bool          // guarded by mu
+	response     *http.Response
+	rawBody      io.Closer     // undecoded response body, closed by Close
+	decompressor io.ReadCloser // guarded by mu, released by closeBody
+	dispatch     error
 }
 
 func newClientStream(ctx context.Context, t *transport, method *method, spec connect.Spec) *clientStream {
@@ -303,7 +306,7 @@ func (s *clientStream) respond(resp *http.Response, err error) {
 	if err == nil {
 		s.response = resp
 		if s.closed {
-			_ = resp.Body.Close()
+			s.closeBodyLocked()
 		}
 	}
 	s.dispatch = err
@@ -337,12 +340,13 @@ func (s *clientStream) finishResponse(resp *http.Response) error {
 			return connect.Errorf(connect.CodeInternal,
 				"unknown encoding %q: accepted encodings are %v", encoding, s.transport.compressors.names)
 		}
-		decompressed, err := decompressBody(compressor, resp.Body)
+		decompressor, err := compressor.Decompress(resp.Body)
 		if err != nil {
 			_ = resp.Body.Close()
 			return connect.Errorf(connect.CodeInternal, "decompress response: %s", err).WithCause(err)
 		}
-		resp.Body = decompressed
+		s.decompressor = decompressor
+		resp.Body = decompressor
 	}
 	if limit := s.transport.options.maxReadBytes; limit > 0 {
 		resp.Body = http.MaxBytesReader(nil, resp.Body, limit)
@@ -360,6 +364,8 @@ func (s *clientStream) finishResponse(resp *http.Response) error {
 }
 
 func (s *clientStream) Receive(msg any) error {
+	s.receiveMu.Lock()
+	defer s.receiveMu.Unlock()
 	if s.received {
 		return io.EOF
 	}
@@ -370,7 +376,7 @@ func (s *clientStream) Receive(msg any) error {
 	contentType := s.response.Header.Get("Content-Type")
 	if s.response.StatusCode/100 != 2 {
 		s.received = true
-		defer s.response.Body.Close()
+		defer s.closeBody()
 		body, err := io.ReadAll(s.response.Body)
 		if err != nil {
 			return s.readError(err)
@@ -385,7 +391,7 @@ func (s *clientStream) Receive(msg any) error {
 		return s.receiveChunk(pmsg, contentType)
 	}
 	s.received = true
-	defer s.response.Body.Close()
+	defer s.closeBody()
 	target := s.method.httpRule
 	if err := decodeBody(s.ctx, s.response.Body, contentType, target.responseBodyFields, s.transport.codec, pmsg); err != nil {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
@@ -409,7 +415,7 @@ func (s *clientStream) receiveChunk(pmsg proto.Message, contentType string) erro
 	data, err := readChunk(s.response.Body)
 	if err != nil {
 		s.received = true
-		_ = s.response.Body.Close()
+		s.closeBody()
 		if errors.Is(err, io.EOF) {
 			return io.EOF
 		}
@@ -430,10 +436,30 @@ func (s *clientStream) Close() error {
 	rawBody := s.rawBody
 	s.mu.Unlock()
 	if rawBody != nil {
-		// Receive may still be decoding, so leave the decompressor to it.
-		_ = rawBody.Close()
+		_ = rawBody.Close() // unblocks a Receive reading the body
 	}
+	s.receiveMu.Lock()
+	defer s.receiveMu.Unlock()
+	s.closeBody()
 	return nil
+}
+
+// closeBody releases the decompressor, at most once, and closes the raw
+// response body. No Receive may be reading the body.
+func (s *clientStream) closeBody() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closeBodyLocked()
+}
+
+func (s *clientStream) closeBodyLocked() {
+	if s.decompressor != nil {
+		_ = s.decompressor.Close()
+		s.decompressor = nil
+	}
+	if s.rawBody != nil {
+		_ = s.rawBody.Close()
+	}
 }
 
 // doError classifies a failed HTTP round trip.

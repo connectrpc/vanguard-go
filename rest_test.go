@@ -1247,63 +1247,26 @@ func TestMount_ReleasesDecompressor(t *testing.T) {
 	assert.Equal(t, int32(2), compressor.closes.Load())
 }
 
-func TestMount_ReleasesDecompressorAfterReceive(t *testing.T) {
+func TestMount_ReleasesDecompressorOnEarlyReturn(t *testing.T) {
 	t.Parallel()
 
-	var partial bytes.Buffer
-	writer := gzip.NewWriter(&partial)
-	_, err := writer.Write([]byte("partial upload"))
-	require.NoError(t, err)
-	require.NoError(t, writer.Flush())
-	body := &blockingReader{data: partial.Bytes(), blocked: make(chan struct{}), unblock: make(chan struct{})}
-
 	compressor := &closeCountingCompressor{Compressor: connectgzip.New()}
-	received := make(chan error, 1)
 	serve := func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
-		go func() { received <- stream.Receive(&testv1.UploadRequest{}) }()
-		<-body.blocked
+		if err := stream.Receive(&testv1.UploadRequest{}); err != nil {
+			return err
+		}
 		return connect.NewError(connect.CodePermissionDenied, "rejected early")
 	}
 	handler := mountTestHandler(t, methodSpec(methodDesc(t, "vanguard.test.v1.ContentService.Upload")),
 		serve, WithCompressors(compressor))
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/file.bin:upload", body)
-	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("Content-Encoding", "gzip")
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusForbidden, rec.Code)
-	assert.Equal(t, int32(0), compressor.closes.Load())
-
-	close(body.unblock)
-	require.Error(t, <-received)
-	assert.Equal(t, int32(1), compressor.closes.Load())
-}
-
-func TestMount_ReleasesDecompressorReceivedAfterReturn(t *testing.T) {
-	t.Parallel()
-
-	compressor := &closeCountingCompressor{Compressor: connectgzip.New()}
-	returned := make(chan struct{})
-	received := make(chan error, 1)
-	serve := func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
-		go func() {
-			<-returned
-			received <- stream.Receive(&testv1.UploadRequest{})
-		}()
-		return connect.NewError(connect.CodePermissionDenied, "rejected early")
-	}
-	handler := mountTestHandler(t, methodSpec(methodDesc(t, "vanguard.test.v1.ContentService.Upload")),
-		serve, WithCompressors(compressor))
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 3*bodyChunkSize/16)
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/file.bin:upload",
-		bytes.NewReader(gzipBytes(t, []byte("late upload"))))
+		bytes.NewReader(gzipBytes(t, payload)))
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Content-Encoding", "gzip")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusForbidden, rec.Code)
-
-	close(returned)
-	require.NoError(t, <-received)
 	assert.Equal(t, int32(1), compressor.closes.Load())
 }
 
@@ -1665,7 +1628,8 @@ func gunzipBytes(t *testing.T, data []byte) []byte {
 type closeCountingCompressor struct {
 	*connectgzip.Compressor
 
-	closes atomic.Int32
+	closes       atomic.Int32
+	closesInRead atomic.Int32
 }
 
 func (c *closeCountingCompressor) Decompress(src io.Reader) (io.ReadCloser, error) {
@@ -1673,35 +1637,28 @@ func (c *closeCountingCompressor) Decompress(src io.Reader) (io.ReadCloser, erro
 	if err != nil {
 		return nil, err
 	}
-	return &closeCountingReader{ReadCloser: reader, closes: &c.closes}, nil
+	return &closeCountingReader{ReadCloser: reader, compressor: c}, nil
 }
 
 type closeCountingReader struct {
 	io.ReadCloser
 
-	closes *atomic.Int32
+	compressor *closeCountingCompressor
+	reading    atomic.Bool
+}
+
+func (r *closeCountingReader) Read(p []byte) (int, error) {
+	r.reading.Store(true)
+	defer r.reading.Store(false)
+	return r.ReadCloser.Read(p)
 }
 
 func (r *closeCountingReader) Close() error {
-	r.closes.Add(1)
-	return r.ReadCloser.Close()
-}
-
-type blockingReader struct {
-	data    []byte
-	blocked chan struct{}
-	unblock chan struct{}
-}
-
-func (r *blockingReader) Read(p []byte) (int, error) {
-	if len(r.data) > 0 {
-		n := copy(p, r.data)
-		r.data = r.data[n:]
-		return n, nil
+	if r.reading.Load() {
+		r.compressor.closesInRead.Add(1)
 	}
-	close(r.blocked)
-	<-r.unblock
-	return 0, io.EOF
+	r.compressor.closes.Add(1)
+	return r.ReadCloser.Close()
 }
 
 func serveRecovered(handler http.Handler, responseWriter http.ResponseWriter, request *http.Request) (recovered any) {

@@ -15,7 +15,6 @@
 package vanguard
 
 import (
-	"io"
 	"strings"
 
 	"connectrpc.com/connect/v2"
@@ -77,38 +76,3 @@ func (c *compressors) negotiate(sent, accept string) (request, response connect.
 }
 
 func isCommaOrSpace(r rune) bool { return r == ',' || r == ' ' }
-
-// decompressBody wraps body so reads are decompressed. Close releases both.
-func decompressBody(compressor connect.Compressor, body io.ReadCloser) (io.ReadCloser, error) {
-	reader, err := compressor.Decompress(body)
-	if err != nil {
-		return nil, err
-	}
-	return &decompressedBody{decompressor: reader, body: body}, nil
-}
-
-// decompressedBody releases its pooled decompressor when a Read ends the
-// stream, on the reading goroutine, so Close never races an in-flight Read.
-type decompressedBody struct {
-	decompressor io.ReadCloser
-	body         io.Closer
-	err          error // set once the decompressor is released
-}
-
-func (d *decompressedBody) Read(data []byte) (int, error) {
-	if d.err != nil {
-		return 0, d.err
-	}
-	size, err := d.decompressor.Read(data)
-	if err != nil {
-		d.err = err
-		_ = d.decompressor.Close()
-	}
-	return size, err
-}
-
-// Close closes body, failing any Read in flight. A decompressor not read to
-// the end is left to the garbage collector.
-func (d *decompressedBody) Close() error {
-	return d.body.Close()
-}
