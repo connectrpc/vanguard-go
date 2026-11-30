@@ -15,11 +15,8 @@
 package vanguard
 
 import (
-	"errors"
 	"io"
-	"net/http"
 	"strings"
-	"sync/atomic"
 
 	"connectrpc.com/connect/v2"
 )
@@ -90,40 +87,28 @@ func decompressBody(compressor connect.Compressor, body io.ReadCloser) (io.ReadC
 	return &decompressedBody{decompressor: reader, body: body}, nil
 }
 
-// decompressedBody is a body read through a pooled decompressor that may be
-// closed during a Read, which then releases it.
+// decompressedBody releases its pooled decompressor when a Read ends the
+// stream, on the reading goroutine, so Close never races an in-flight Read.
 type decompressedBody struct {
 	decompressor io.ReadCloser
 	body         io.Closer
-	state        atomic.Int32
+	err          error // set once the decompressor is released
 }
 
-const (
-	bodyIdle int32 = iota
-	bodyReading
-	bodyClosed
-)
-
-// Read returns [http.ErrBodyReadAfterClose] after Close.
 func (d *decompressedBody) Read(data []byte) (int, error) {
-	if !d.state.CompareAndSwap(bodyIdle, bodyReading) {
-		return 0, http.ErrBodyReadAfterClose
+	if d.err != nil {
+		return 0, d.err
 	}
 	size, err := d.decompressor.Read(data)
-	if !d.state.CompareAndSwap(bodyReading, bodyIdle) {
-		_ = d.release() // Close ran during this Read and left the release to it
+	if err != nil {
+		d.err = err
+		_ = d.decompressor.Close()
 	}
 	return size, err
 }
 
-// Close releases the decompressor and closes body, at most once.
+// Close closes body, failing any Read in flight. A decompressor not read to
+// the end is left to the garbage collector.
 func (d *decompressedBody) Close() error {
-	if d.state.Swap(bodyClosed) != bodyIdle {
-		return nil // already closed, or the in-flight Read releases
-	}
-	return d.release()
-}
-
-func (d *decompressedBody) release() error {
-	return errors.Join(d.decompressor.Close(), d.body.Close())
+	return d.body.Close()
 }

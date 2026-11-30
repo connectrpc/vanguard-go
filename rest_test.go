@@ -1279,6 +1279,34 @@ func TestMount_ReleasesDecompressorAfterReceive(t *testing.T) {
 	assert.Equal(t, int32(1), compressor.closes.Load())
 }
 
+func TestMount_ReleasesDecompressorReceivedAfterReturn(t *testing.T) {
+	t.Parallel()
+
+	compressor := &closeCountingCompressor{Compressor: connectgzip.New()}
+	returned := make(chan struct{})
+	received := make(chan error, 1)
+	serve := func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+		go func() {
+			<-returned
+			received <- stream.Receive(&testv1.UploadRequest{})
+		}()
+		return connect.NewError(connect.CodePermissionDenied, "rejected early")
+	}
+	handler := mountTestHandler(t, methodSpec(methodDesc(t, "vanguard.test.v1.ContentService.Upload")),
+		serve, WithCompressors(compressor))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/file.bin:upload",
+		bytes.NewReader(gzipBytes(t, []byte("late upload"))))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Content-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	close(returned)
+	require.NoError(t, <-received)
+	assert.Equal(t, int32(1), compressor.closes.Load())
+}
+
 func TestMount_AbortsAfterCommit(t *testing.T) {
 	t.Parallel()
 
