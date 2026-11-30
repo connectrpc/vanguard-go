@@ -116,7 +116,6 @@ func readChunk(body io.Reader) ([]byte, error) {
 	buf := make([]byte, bodyChunkSize)
 	size := 0
 	for size < len(buf) {
-		// Unlike io.ReadFull, an io.ErrUnexpectedEOF from body is an error.
 		read, err := body.Read(buf[size:])
 		size += read
 		if errors.Is(err, io.EOF) {

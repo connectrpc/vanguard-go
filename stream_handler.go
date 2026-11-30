@@ -72,10 +72,10 @@ type serverStream struct {
 	requestCompressor  connect.Compressor // nil for identity
 	responseCompressor connect.Compressor // nil for identity
 	compressWriter     io.WriteCloser     // set when the response is compressed
-	decompressor       io.ReadCloser      // open while a compressed request is read
+	decompressor       io.ReadCloser
 
 	body    io.Reader // opened on the first Receive
-	recvErr error     // io.EOF once the body is exhausted, or the read error
+	recvErr error
 
 	sent       bool
 	headersSet bool
@@ -160,8 +160,6 @@ func (s *serverStream) Receive(msg any) error {
 	return s.decodeURL(pmsg)
 }
 
-// closeRequest releases the request decompressor, if any. It runs on the
-// receiving goroutine once the body ends, and after Call returns.
 func (s *serverStream) closeRequest() {
 	if s.decompressor != nil {
 		_ = s.decompressor.Close()

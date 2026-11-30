@@ -53,8 +53,7 @@ type clientStream struct {
 	pipe           *io.PipeWriter // client-stream request body
 	compressWriter io.WriteCloser
 
-	// Receive side. Receive holds receiveMu, so Close can wait out an
-	// in-flight Receive before it releases the decompressor.
+	// Receive side.
 	receiveMu sync.Mutex
 	received  bool
 
@@ -63,8 +62,8 @@ type clientStream struct {
 	responded    bool          // guarded by mu
 	closed       bool          // guarded by mu
 	response     *http.Response
-	rawBody      io.Closer     // undecoded response body, closed by Close
-	decompressor io.ReadCloser // guarded by mu, released by closeBody
+	rawBody      io.Closer // undecoded response body, closed by Close
+	decompressor io.ReadCloser
 	dispatch     error
 }
 
@@ -306,7 +305,7 @@ func (s *clientStream) respond(resp *http.Response, err error) {
 	if err == nil {
 		s.response = resp
 		if s.closed {
-			s.closeBodyLocked()
+			s.closeResponse()
 		}
 	}
 	s.dispatch = err
@@ -376,7 +375,7 @@ func (s *clientStream) Receive(msg any) error {
 	contentType := s.response.Header.Get("Content-Type")
 	if s.response.StatusCode/100 != 2 {
 		s.received = true
-		defer s.closeBody()
+		defer s.closeResponse()
 		body, err := io.ReadAll(s.response.Body)
 		if err != nil {
 			return s.readError(err)
@@ -391,7 +390,7 @@ func (s *clientStream) Receive(msg any) error {
 		return s.receiveChunk(pmsg, contentType)
 	}
 	s.received = true
-	defer s.closeBody()
+	defer s.closeResponse()
 	target := s.method.httpRule
 	if err := decodeBody(s.ctx, s.response.Body, contentType, target.responseBodyFields, s.transport.codec, pmsg); err != nil {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
@@ -415,7 +414,7 @@ func (s *clientStream) receiveChunk(pmsg proto.Message, contentType string) erro
 	data, err := readChunk(s.response.Body)
 	if err != nil {
 		s.received = true
-		s.closeBody()
+		s.closeResponse()
 		if errors.Is(err, io.EOF) {
 			return io.EOF
 		}
@@ -436,23 +435,21 @@ func (s *clientStream) Close() error {
 	rawBody := s.rawBody
 	s.mu.Unlock()
 	if rawBody != nil {
-		_ = rawBody.Close() // unblocks a Receive reading the body
+		_ = rawBody.Close()
 	}
 	s.receiveMu.Lock()
 	defer s.receiveMu.Unlock()
-	s.closeBody()
+	select {
+	case <-s.ready:
+		s.closeResponse()
+	default: // respond sees closed and closes the response itself
+	}
 	return nil
 }
 
-// closeBody releases the decompressor, at most once, and closes the raw
-// response body. No Receive may be reading the body.
-func (s *clientStream) closeBody() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closeBodyLocked()
-}
-
-func (s *clientStream) closeBodyLocked() {
+// closeResponse releases the response body. respond owns it until ready is
+// closed, and the holder of receiveMu after.
+func (s *clientStream) closeResponse() {
 	if s.decompressor != nil {
 		_ = s.decompressor.Close()
 		s.decompressor = nil
