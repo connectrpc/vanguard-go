@@ -15,7 +15,10 @@
 package vanguard
 
 import (
+	"io"
+	"net/http"
 	"strings"
+	"sync"
 
 	"connectrpc.com/connect/v2"
 )
@@ -76,3 +79,53 @@ func (c *compressors) negotiate(sent, accept string) (request, response connect.
 }
 
 func isCommaOrSpace(r rune) bool { return r == ',' || r == ' ' }
+
+func decompressBody(compressor connect.Compressor, body io.ReadCloser) (io.ReadCloser, error) {
+	reader, err := compressor.Decompress(body)
+	if err != nil {
+		return nil, err
+	}
+	return &decompressedBody{decompressor: reader, body: body}, nil
+}
+
+type decompressedBody struct {
+	decompressor io.ReadCloser
+	body         io.Closer
+
+	mu      sync.Mutex
+	reading bool
+	closed  bool
+}
+
+func (d *decompressedBody) Read(data []byte) (int, error) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return 0, http.ErrBodyReadAfterClose
+	}
+	d.reading = true
+	d.mu.Unlock()
+	size, err := d.decompressor.Read(data)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.reading = false
+	if d.closed {
+		_ = d.decompressor.Close()
+	}
+	return size, err
+}
+
+func (d *decompressedBody) Close() error {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil
+	}
+	d.closed = true
+	reading := d.reading
+	d.mu.Unlock()
+	if !reading {
+		_ = d.decompressor.Close()
+	}
+	return d.body.Close()
+}

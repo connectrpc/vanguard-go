@@ -333,8 +333,10 @@ func TestTransport_ReleasesDecompressorOnClose(t *testing.T) {
 		} else {
 			require.NoError(t, stream.Close())
 		}
+		_, err = stream.Receive()
+		require.Error(t, err)
 		assert.Equal(t, int32(1), compressor.closes.Load(), "concurrent=%v", concurrent)
-		assert.Equal(t, int32(0), compressor.closesInRead.Load(), "concurrent=%v", concurrent)
+		assert.Equal(t, int32(0), compressor.misuse.Load(), "concurrent=%v", concurrent)
 	}
 }
 

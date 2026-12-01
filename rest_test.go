@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -30,6 +31,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connectgzip"
@@ -1245,19 +1247,14 @@ func TestMount_ReleasesDecompressor(t *testing.T) {
 		handler.ServeHTTP(httptest.NewRecorder(), req)
 	}
 	assert.Equal(t, int32(2), compressor.closes.Load())
-}
 
-func TestMount_ReleasesDecompressorOnEarlyReturn(t *testing.T) {
-	t.Parallel()
-
-	compressor := &closeCountingCompressor{Compressor: connectgzip.New()}
 	serve := func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
 		if err := stream.Receive(&testv1.UploadRequest{}); err != nil {
 			return err
 		}
 		return connect.NewError(connect.CodePermissionDenied, "rejected early")
 	}
-	handler := mountTestHandler(t, methodSpec(methodDesc(t, "vanguard.test.v1.ContentService.Upload")),
+	handler = mountTestHandler(t, methodSpec(methodDesc(t, "vanguard.test.v1.ContentService.Upload")),
 		serve, WithCompressors(compressor))
 	payload := bytes.Repeat([]byte("0123456789abcdef"), 3*bodyChunkSize/16)
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/file.bin:upload",
@@ -1267,7 +1264,91 @@ func TestMount_ReleasesDecompressorOnEarlyReturn(t *testing.T) {
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Equal(t, int32(3), compressor.closes.Load())
+}
+
+func TestMount_ReleasesDecompressorAfterReceive(t *testing.T) {
+	t.Parallel()
+
+	var partial bytes.Buffer
+	writer := gzip.NewWriter(&partial)
+	_, err := writer.Write([]byte("partial upload"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Flush())
+	body := &blockingReader{data: partial.Bytes(), blocked: make(chan struct{}), unblock: make(chan struct{})}
+
+	compressor := &closeCountingCompressor{Compressor: connectgzip.New()}
+	var leaked connect.ServerStream
+	received := make(chan error, 1)
+	serve := func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+		leaked = stream
+		go func() { received <- stream.Receive(&testv1.UploadRequest{}) }()
+		<-body.blocked
+		return connect.NewError(connect.CodePermissionDenied, "rejected early")
+	}
+	handler := mountTestHandler(t, methodSpec(methodDesc(t, "vanguard.test.v1.ContentService.Upload")),
+		serve, WithCompressors(compressor))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/file.bin:upload", body)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Content-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Equal(t, int32(0), compressor.closes.Load())
+
+	close(body.unblock)
+	require.Error(t, <-received)
 	assert.Equal(t, int32(1), compressor.closes.Load())
+	require.Error(t, leaked.Receive(&testv1.UploadRequest{}))
+	assert.Equal(t, int32(1), compressor.closes.Load())
+	assert.Equal(t, int32(0), compressor.misuse.Load())
+}
+
+func TestMount_ReturnsWhileUploadStalls(t *testing.T) {
+	t.Parallel()
+
+	stalled := make(chan struct{})
+	serve := func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+		go func() {
+			for stream.Receive(&testv1.UploadRequest{}) == nil {
+				select {
+				case <-stalled:
+				default:
+					close(stalled)
+				}
+			}
+		}()
+		<-stalled
+		return connect.NewError(connect.CodePermissionDenied, "rejected early")
+	}
+	handler := mountTestHandler(t, methodSpec(methodDesc(t, "vanguard.test.v1.ContentService.Upload")),
+		serve, WithCompressors(connectgzip.New()))
+	returned := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(responseWriter http.ResponseWriter, request *http.Request) {
+		handler.ServeHTTP(responseWriter, request)
+		close(returned)
+	}))
+	t.Cleanup(server.Close)
+
+	var partial bytes.Buffer
+	gzipWriter := gzip.NewWriter(&partial)
+	_, err := gzipWriter.Write(bytes.Repeat([]byte("x"), 2*bodyChunkSize))
+	require.NoError(t, err)
+	require.NoError(t, gzipWriter.Flush())
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = fmt.Fprintf(conn, "POST /file.bin:upload HTTP/1.1\r\nHost: test\r\n"+
+		"Content-Type: application/octet-stream\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n",
+		partial.Len()+1<<20)
+	require.NoError(t, err)
+	_, err = conn.Write(partial.Bytes())
+	require.NoError(t, err)
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler blocked behind the stalled upload")
+	}
 }
 
 func TestMount_AbortsAfterCommit(t *testing.T) {
@@ -1628,8 +1709,8 @@ func gunzipBytes(t *testing.T, data []byte) []byte {
 type closeCountingCompressor struct {
 	*connectgzip.Compressor
 
-	closes       atomic.Int32
-	closesInRead atomic.Int32
+	closes atomic.Int32
+	misuse atomic.Int32
 }
 
 func (c *closeCountingCompressor) Decompress(src io.Reader) (io.ReadCloser, error) {
@@ -1645,20 +1726,41 @@ type closeCountingReader struct {
 
 	compressor *closeCountingCompressor
 	reading    atomic.Bool
+	closed     atomic.Bool
 }
 
-func (r *closeCountingReader) Read(p []byte) (int, error) {
+func (r *closeCountingReader) Read(data []byte) (int, error) {
+	if r.closed.Load() {
+		r.compressor.misuse.Add(1)
+	}
 	r.reading.Store(true)
 	defer r.reading.Store(false)
-	return r.ReadCloser.Read(p)
+	return r.ReadCloser.Read(data)
 }
 
 func (r *closeCountingReader) Close() error {
-	if r.reading.Load() {
-		r.compressor.closesInRead.Add(1)
+	if r.reading.Load() || r.closed.Swap(true) {
+		r.compressor.misuse.Add(1)
 	}
 	r.compressor.closes.Add(1)
 	return r.ReadCloser.Close()
+}
+
+type blockingReader struct {
+	data    []byte
+	blocked chan struct{}
+	unblock chan struct{}
+}
+
+func (r *blockingReader) Read(p []byte) (int, error) {
+	if len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	close(r.blocked)
+	<-r.unblock
+	return 0, io.EOF
 }
 
 func serveRecovered(handler http.Handler, responseWriter http.ResponseWriter, request *http.Request) (recovered any) {

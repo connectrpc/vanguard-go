@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 
 	"connectrpc.com/connect/v2"
 	"google.golang.org/protobuf/proto"
@@ -72,10 +73,13 @@ type serverStream struct {
 	requestCompressor  connect.Compressor // nil for identity
 	responseCompressor connect.Compressor // nil for identity
 	compressWriter     io.WriteCloser     // set when the response is compressed
-	decompressor       io.ReadCloser
 
-	body    io.Reader // opened on the first Receive
-	recvErr error
+	mu           sync.Mutex
+	decompressed io.Closer
+	closed       bool
+
+	body io.Reader // opened on the first Receive
+	done bool      // receive side exhausted
 
 	sent       bool
 	headersSet bool
@@ -111,8 +115,8 @@ func (s *serverStream) committed() bool { return s.headersSet }
 // google.api.HttpBody is delivered one chunk per message, with the URL
 // fields on the first.
 func (s *serverStream) Receive(msg any) error {
-	if s.recvErr != nil {
-		return s.recvErr
+	if s.done {
+		return io.EOF
 	}
 	pmsg, ok := msg.(proto.Message)
 	if !ok {
@@ -127,29 +131,23 @@ func (s *serverStream) Receive(msg any) error {
 	fields := s.target.requestBodyFields
 	contentType := s.request.Header.Get("Content-Type")
 	if s.method.spec.StreamType&connect.StreamTypeClient == 0 {
-		s.recvErr = io.EOF
+		s.done = true
 		if fields != nil {
-			err := decodeBody(s.request.Context(), s.body, contentType, fields, s.codec, pmsg)
-			s.closeRequest()
-			if err != nil {
+			if err := decodeBody(s.request.Context(), s.body, contentType, fields, s.codec, pmsg); err != nil {
 				return s.decodeError(err)
 			}
 		}
 		return s.decodeURL(pmsg)
 	}
 	data, err := readChunk(s.body)
-	if err != nil {
-		s.closeRequest()
-	}
 	if errors.Is(err, io.EOF) {
-		s.recvErr = io.EOF
+		s.done = true
 		if !first {
 			return io.EOF
 		}
 		// An empty upload is still one message, carrying the URL fields.
 	} else if err != nil {
-		s.recvErr = s.decodeError(err)
-		return s.recvErr
+		return s.decodeError(err)
 	}
 	if err := setBodyHTTPBody(fields, pmsg, contentType, data); err != nil {
 		return s.decodeError(err)
@@ -161,9 +159,12 @@ func (s *serverStream) Receive(msg any) error {
 }
 
 func (s *serverStream) closeRequest() {
-	if s.decompressor != nil {
-		_ = s.decompressor.Close()
-		s.decompressor = nil
+	s.mu.Lock()
+	s.closed = true
+	decompressed := s.decompressed
+	s.mu.Unlock()
+	if decompressed != nil {
+		_ = decompressed.Close()
 	}
 }
 
@@ -179,12 +180,21 @@ func (s *serverStream) openBody() error {
 	}
 	body := s.request.Body
 	if s.requestCompressor != nil {
-		decompressor, err := s.requestCompressor.Decompress(body)
+		// net/http closes the request body once the reply is flushed. Closing it
+		// sooner blocks behind a pending HTTP/1 Read.
+		decompressed, err := decompressBody(s.requestCompressor, io.NopCloser(body))
 		if err != nil {
 			return connect.Errorf(connect.CodeInvalidArgument, "decompress request: %s", err).WithCause(err)
 		}
-		s.decompressor = decompressor
-		body = decompressor
+		s.mu.Lock()
+		closed := s.closed
+		s.decompressed = decompressed
+		s.mu.Unlock()
+		if closed {
+			_ = decompressed.Close()
+			return connect.NewError(connect.CodeCanceled, "receive after handler returned")
+		}
+		body = decompressed
 	}
 	if limit := s.options.maxReadBytes; limit > 0 {
 		body = http.MaxBytesReader(nil, body, limit)

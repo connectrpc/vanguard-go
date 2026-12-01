@@ -54,17 +54,14 @@ type clientStream struct {
 	compressWriter io.WriteCloser
 
 	// Receive side.
-	receiveMu sync.Mutex
-	received  bool
+	received bool
 
-	mu           sync.Mutex
-	ready        chan struct{} // closed once response or dispatch is set
-	responded    bool          // guarded by mu
-	closed       bool          // guarded by mu
-	response     *http.Response
-	rawBody      io.Closer // undecoded response body, closed by Close
-	decompressor io.ReadCloser
-	dispatch     error
+	mu        sync.Mutex
+	ready     chan struct{} // closed once response or dispatch is set
+	responded bool          // guarded by mu
+	closed    bool          // guarded by mu
+	response  *http.Response
+	dispatch  error
 }
 
 func newClientStream(ctx context.Context, t *transport, method *method, spec connect.Spec) *clientStream {
@@ -299,13 +296,12 @@ func (s *clientStream) respond(resp *http.Response, err error) {
 		return
 	}
 	if err == nil {
-		s.rawBody = resp.Body
 		err = s.finishResponse(resp)
 	}
 	if err == nil {
 		s.response = resp
 		if s.closed {
-			s.closeResponse()
+			_ = resp.Body.Close()
 		}
 	}
 	s.dispatch = err
@@ -339,13 +335,12 @@ func (s *clientStream) finishResponse(resp *http.Response) error {
 			return connect.Errorf(connect.CodeInternal,
 				"unknown encoding %q: accepted encodings are %v", encoding, s.transport.compressors.names)
 		}
-		decompressor, err := compressor.Decompress(resp.Body)
+		decompressed, err := decompressBody(compressor, resp.Body)
 		if err != nil {
 			_ = resp.Body.Close()
 			return connect.Errorf(connect.CodeInternal, "decompress response: %s", err).WithCause(err)
 		}
-		s.decompressor = decompressor
-		resp.Body = decompressor
+		resp.Body = decompressed
 	}
 	if limit := s.transport.options.maxReadBytes; limit > 0 {
 		resp.Body = http.MaxBytesReader(nil, resp.Body, limit)
@@ -363,8 +358,12 @@ func (s *clientStream) finishResponse(resp *http.Response) error {
 }
 
 func (s *clientStream) Receive(msg any) error {
-	s.receiveMu.Lock()
-	defer s.receiveMu.Unlock()
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return contextError(context.Canceled)
+	}
 	if s.received {
 		return io.EOF
 	}
@@ -375,7 +374,7 @@ func (s *clientStream) Receive(msg any) error {
 	contentType := s.response.Header.Get("Content-Type")
 	if s.response.StatusCode/100 != 2 {
 		s.received = true
-		defer s.closeResponse()
+		defer s.response.Body.Close()
 		body, err := io.ReadAll(s.response.Body)
 		if err != nil {
 			return s.readError(err)
@@ -390,7 +389,7 @@ func (s *clientStream) Receive(msg any) error {
 		return s.receiveChunk(pmsg, contentType)
 	}
 	s.received = true
-	defer s.closeResponse()
+	defer s.response.Body.Close()
 	target := s.method.httpRule
 	if err := decodeBody(s.ctx, s.response.Body, contentType, target.responseBodyFields, s.transport.codec, pmsg); err != nil {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
@@ -414,7 +413,7 @@ func (s *clientStream) receiveChunk(pmsg proto.Message, contentType string) erro
 	data, err := readChunk(s.response.Body)
 	if err != nil {
 		s.received = true
-		s.closeResponse()
+		_ = s.response.Body.Close()
 		if errors.Is(err, io.EOF) {
 			return io.EOF
 		}
@@ -432,31 +431,12 @@ func (s *clientStream) Close() error {
 	s.cancel() // aborts an in-flight request, unblocking Send and Receive
 	s.mu.Lock()
 	s.closed = true
-	rawBody := s.rawBody
+	response := s.response
 	s.mu.Unlock()
-	if rawBody != nil {
-		_ = rawBody.Close()
-	}
-	s.receiveMu.Lock()
-	defer s.receiveMu.Unlock()
-	select {
-	case <-s.ready:
-		s.closeResponse()
-	default: // respond sees closed and closes the response itself
+	if response != nil {
+		_ = response.Body.Close()
 	}
 	return nil
-}
-
-// closeResponse releases the response body. respond owns it until ready is
-// closed, and the holder of receiveMu after.
-func (s *clientStream) closeResponse() {
-	if s.decompressor != nil {
-		_ = s.decompressor.Close()
-		s.decompressor = nil
-	}
-	if s.rawBody != nil {
-		_ = s.rawBody.Close()
-	}
 }
 
 // doError classifies a failed HTTP round trip.
