@@ -1038,6 +1038,9 @@ func TestMount_RESTRequests(t *testing.T) {
 					if compress && rsp.Code == http.StatusOK && len(body) > 0 {
 						assert.Equal(t, "gzip", rsp.Header().Get("Content-Encoding"))
 					}
+					if rsp.Code != http.StatusOK {
+						assert.Empty(t, rsp.Header().Values("Content-Encoding"), "error response Content-Encoding")
+					}
 					if rsp.Header().Get("Content-Encoding") == "gzip" {
 						body = gunzipBytes(t, body)
 					}
@@ -1226,6 +1229,7 @@ func TestMount_CompressionOptions(t *testing.T) {
 	assert.Equal(t, http.StatusNotImplemented, rec.Code)
 	assert.Equal(t, "gzip", rec.Header().Get("Accept-Encoding"))
 	assert.Contains(t, rec.Body.String(), `unknown compression \"zstd\"`)
+	assert.Empty(t, rec.Header().Values("Content-Encoding"))
 
 	rec = post(bookEchoHandler(t, WithCompressors()), "")
 	require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
@@ -1454,12 +1458,14 @@ func TestMount_ErrorCodec(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 	assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+	assert.Empty(t, rec.Header().Values("Content-Encoding"))
 	assert.JSONEq(t, `{"error":{"code":5,"message":"no such book"}}`, rec.Body.String())
 
 	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/unknown", nil)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusNotFound, rec.Code)
+	assert.Empty(t, rec.Header().Values("Content-Encoding"))
 	assert.JSONEq(t, `{"error":{"code":5,"message":"no REST route for /v1/unknown"}}`, rec.Body.String())
 }
 

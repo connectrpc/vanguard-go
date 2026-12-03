@@ -92,7 +92,6 @@ func httpWriteStatus(ctx context.Context, rsp http.ResponseWriter, codec RESTCod
 
 	hdr := rsp.Header()
 	hdr.Set("Content-Type", "application/"+codec.Name())
-	hdr.Set("Content-Encoding", "identity")
 	rsp.WriteHeader(statusCode)
 	_ = codec.MarshalWrite(ctx, rsp, stat)
 }
