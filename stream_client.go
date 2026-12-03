@@ -61,7 +61,6 @@ type clientStream struct {
 	responded bool          // guarded by mu
 	closed    bool          // guarded by mu
 	response  *http.Response
-	rawBody   io.Closer // undecoded response body, closed by Close
 	dispatch  error
 }
 
@@ -297,7 +296,6 @@ func (s *clientStream) respond(resp *http.Response, err error) {
 		return
 	}
 	if err == nil {
-		s.rawBody = resp.Body
 		err = s.finishResponse(resp)
 	}
 	if err == nil {
@@ -360,6 +358,12 @@ func (s *clientStream) finishResponse(resp *http.Response) error {
 }
 
 func (s *clientStream) Receive(msg any) error {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return contextError(context.Canceled)
+	}
 	if s.received {
 		return io.EOF
 	}
@@ -427,11 +431,10 @@ func (s *clientStream) Close() error {
 	s.cancel() // aborts an in-flight request, unblocking Send and Receive
 	s.mu.Lock()
 	s.closed = true
-	rawBody := s.rawBody
+	response := s.response
 	s.mu.Unlock()
-	if rawBody != nil {
-		// Receive may still be decoding, so leave the decompressor to it.
-		_ = rawBody.Close()
+	if response != nil {
+		_ = response.Body.Close()
 	}
 	return nil
 }

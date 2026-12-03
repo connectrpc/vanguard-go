@@ -293,6 +293,53 @@ func TestTransport_ContentService_RoundTrip(t *testing.T) {
 	assert.Equal(t, connect.CodeNotFound, connect.CodeOf(err))
 }
 
+func TestTransport_ReleasesDecompressorOnClose(t *testing.T) {
+	t.Parallel()
+
+	payload := gzipBytes(t, bytes.Repeat([]byte("0123456789abcdef"), 3*bodyChunkSize/16))
+	srv := httptest.NewServer(http.HandlerFunc(func(responseWriter http.ResponseWriter, request *http.Request) {
+		responseWriter.Header().Set("Content-Type", "text/plain")
+		responseWriter.Header().Set("Content-Encoding", "gzip")
+		_, _ = responseWriter.Write(payload[:len(payload)/2])
+		_ = http.NewResponseController(responseWriter).Flush()
+		<-request.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+
+	for _, concurrent := range []bool{false, true} {
+		compressor := &closeCountingCompressor{Compressor: connectgzip.New()}
+		reads := make(chan struct{}, 64)
+		httpClient := &http.Client{Transport: signalingTransport{base: srv.Client().Transport, reads: reads}}
+		restTransport, err := NewTransport(httpClient, srv.URL, WithCompressors(compressor))
+		require.NoError(t, err)
+		client := testv1connect.NewContentServiceClient(connect.NewClient(restTransport))
+
+		stream, err := client.Download(t.Context(), &testv1.DownloadRequest{Filename: "file.bin"})
+		require.NoError(t, err)
+		_, err = stream.Receive()
+		require.NoError(t, err)
+		if concurrent {
+			for len(reads) > 0 {
+				<-reads
+			}
+			received := make(chan error, 1)
+			go func() {
+				_, err := stream.Receive()
+				received <- err
+			}()
+			<-reads
+			require.NoError(t, stream.Close())
+			require.Error(t, <-received)
+		} else {
+			require.NoError(t, stream.Close())
+		}
+		_, err = stream.Receive()
+		require.Error(t, err)
+		assert.Equal(t, int32(1), compressor.closes.Load(), "concurrent=%v", concurrent)
+		assert.Equal(t, int32(0), compressor.misuse.Load(), "concurrent=%v", concurrent)
+	}
+}
+
 func TestTransport_Compression(t *testing.T) {
 	t.Parallel()
 
@@ -452,4 +499,32 @@ type failingHTTPClient struct{}
 func (failingHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	_, _ = io.CopyN(io.Discard, req.Body, 3)
 	return nil, errors.New("connection reset")
+}
+
+type signalingTransport struct {
+	base  http.RoundTripper
+	reads chan struct{}
+}
+
+func (s signalingTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	resp, err := s.base.RoundTrip(request)
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = &signalingBody{ReadCloser: resp.Body, reads: s.reads}
+	return resp, nil
+}
+
+type signalingBody struct {
+	io.ReadCloser
+
+	reads chan struct{}
+}
+
+func (b *signalingBody) Read(p []byte) (int, error) {
+	select {
+	case b.reads <- struct{}{}:
+	default:
+	}
+	return b.ReadCloser.Read(p)
 }
