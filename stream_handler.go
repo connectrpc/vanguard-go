@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 
 	"connectrpc.com/connect/v2"
 	"google.golang.org/protobuf/proto"
@@ -72,6 +73,10 @@ type serverStream struct {
 	requestCompressor  connect.Compressor // nil for identity
 	responseCompressor connect.Compressor // nil for identity
 	compressWriter     io.WriteCloser     // set when the response is compressed
+
+	mu           sync.Mutex
+	decompressed io.Closer
+	closed       bool
 
 	body io.Reader // opened on the first Receive
 	done bool      // receive side exhausted
@@ -153,6 +158,16 @@ func (s *serverStream) Receive(msg any) error {
 	return s.decodeURL(pmsg)
 }
 
+func (s *serverStream) closeRequest() {
+	s.mu.Lock()
+	s.closed = true
+	decompressed := s.decompressed
+	s.mu.Unlock()
+	if decompressed != nil {
+		_ = decompressed.Close()
+	}
+}
+
 // openBody asserts a rule without a body mapping got none, and otherwise
 // prepares the request body: decompressed, then capped at maxReadBytes.
 func (s *serverStream) openBody() error {
@@ -165,9 +180,19 @@ func (s *serverStream) openBody() error {
 	}
 	body := s.request.Body
 	if s.requestCompressor != nil {
-		decompressed, err := decompressBody(s.requestCompressor, body)
+		// net/http closes the request body once the reply is flushed. Closing it
+		// sooner blocks behind a pending HTTP/1 Read.
+		decompressed, err := decompressBody(s.requestCompressor, io.NopCloser(body))
 		if err != nil {
 			return connect.Errorf(connect.CodeInvalidArgument, "decompress request: %s", err).WithCause(err)
+		}
+		s.mu.Lock()
+		closed := s.closed
+		s.decompressed = decompressed
+		s.mu.Unlock()
+		if closed {
+			_ = decompressed.Close()
+			return connect.NewError(connect.CodeCanceled, "receive after handler returned")
 		}
 		body = decompressed
 	}
