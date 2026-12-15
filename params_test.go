@@ -385,6 +385,17 @@ func TestSetParameter(t *testing.T) {
 			FieldMask: &fieldmaskpb.FieldMask{Paths: []string{"foo", "bar.baz"}},
 		},
 	}, {
+		fields: "field_mask",
+		value:  "*",
+		want: &testv1.ParameterValues{
+			FieldMask: &fieldmaskpb.FieldMask{Paths: []string{"*"}},
+		},
+	}, {
+		fields:  "field_mask",
+		value:   "foo,*",
+		want:    &testv1.ParameterValues{},
+		wantErr: "invalid_argument: invalid parameter \"field_mask\" value for type \"message\": foo,*",
+	}, {
 		fields: "enum_value",
 		value:  "1",
 		want: &testv1.ParameterValues{
@@ -732,6 +743,12 @@ func TestGetParameter(t *testing.T) {
 			FieldMask: &fieldmaskpb.FieldMask{Paths: []string{"foo", "bar.baz"}},
 		},
 		want: "foo,bar.baz", // TODO: validate against the descriptor?
+	}, {
+		fields: "field_mask",
+		msg: &testv1.ParameterValues{
+			FieldMask: &fieldmaskpb.FieldMask{Paths: []string{"*"}},
+		},
+		want: "*",
 	}, {
 		fields: "enum_value",
 		msg: &testv1.ParameterValues{
