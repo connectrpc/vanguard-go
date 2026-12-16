@@ -551,8 +551,13 @@ func (o *operation) handle() {
 	if serverRequestBuilder != nil {
 		var hasBody bool
 		var err error
-		o.request.URL.Path, o.request.URL.RawQuery, o.request.Method, hasBody, err =
+		o.request.URL.RawPath, o.request.URL.RawQuery, o.request.Method, hasBody, err =
 			serverRequestBuilder.requestLine(o, reqMsg.msg)
+		if err != nil {
+			o.reportError(err)
+			return
+		}
+		o.request.URL.Path, err = url.PathUnescape(o.request.URL.RawPath)
 		if err != nil {
 			o.reportError(err)
 			return
@@ -612,7 +617,7 @@ func (o *operation) resolveMethod(transcoder *Transcoder) error {
 	uriPath := o.request.URL.Path
 	if o.client.protocol.protocol() == ProtocolREST {
 		var methods routeMethods
-		o.restTarget, o.restVars, methods = transcoder.restRoutes.match(uriPath, o.request.Method)
+		o.restTarget, o.restVars, methods = transcoder.restRoutes.match(o.request.URL.EscapedPath(), o.request.Method)
 		if o.restTarget != nil {
 			o.methodConf = o.restTarget.config
 			return nil

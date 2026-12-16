@@ -189,6 +189,30 @@ func TestMux_RPCxREST(t *testing.T) {
 			},
 		},
 	}, {
+		name: "GetBook-EscapedPath",
+		input: func(clients testClients, hdr http.Header) (http.Header, []proto.Message, http.Header, error) {
+			msgs := []proto.Message{
+				&testv1.GetBookRequest{Name: "shelves/a%2Fb/books/c d"},
+			}
+			return outputFromUnary(ctx, clients.libClient.GetBook, hdr, msgs)
+		},
+		stream: testStream{
+			method: "/v1/shelves/a%2Fb/books/c%20d",
+			msgs: []testMsg{
+				{in: &testMsgIn{
+					msg: nil, // GET request.
+				}},
+				{out: &testMsgOut{
+					msg: &testv1.Book{Name: "shelves/a%2Fb/books/c d"},
+				}},
+			},
+		},
+		output: output{
+			messages: []proto.Message{
+				&testv1.Book{Name: "shelves/a%2Fb/books/c d"},
+			},
+		},
+	}, {
 		name: "GetBook-Error",
 		input: func(clients testClients, hdr http.Header) (http.Header, []proto.Message, http.Header, error) {
 			hdr.Set("Message", "hello")

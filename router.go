@@ -136,7 +136,10 @@ func (t *routeTrie) match(uriPath, httpMethod string) (*routeTarget, []routeTarg
 	// Verbs cannot contain a colon, so the verb follows the last one.
 	if pos := strings.LastIndexByte(lastElement, ':'); pos >= 0 {
 		path[len(path)-1] = lastElement[:pos]
-		verb = lastElement[pos+1:]
+		var ok bool
+		if verb, ok = canonicalSegment(lastElement[pos+1:]); !ok {
+			return nil, nil, nil
+		}
 	}
 	target, methods := t.findTarget(path, verb, httpMethod)
 	if target == nil && verb != "" {
@@ -170,10 +173,12 @@ func (t *routeTrie) findTarget(path []string, verb, method string) (*routeTarget
 	current := path[0]
 	path = path[1:]
 
-	if child := t.children[current]; child != nil {
-		target, methods := child.findTarget(path, verb, method)
-		if target != nil || methods != nil {
-			return target, methods
+	if literal, ok := canonicalSegment(current); ok {
+		if child := t.children[literal]; child != nil {
+			target, methods := child.findTarget(path, verb, method)
+			if target != nil || methods != nil {
+				return target, methods
+			}
 		}
 	}
 
@@ -190,6 +195,16 @@ func (t *routeTrie) findTarget(path []string, verb, method string) (*routeTarget
 		return childDblAst.findTarget(nil, verb, method)
 	}
 	return nil, nil
+}
+
+// canonicalSegment returns the escaped segment in the canonical form of
+// template literals, or false if it holds an invalid escape.
+func canonicalSegment(segment string) (string, bool) {
+	unescaped, err := pathUnescape(segment, pathEncodeSingle)
+	if err != nil {
+		return "", false
+	}
+	return pathEscape(unescaped, pathEncodeSingle), true
 }
 
 // getTarget gets the target for the given verb and method from the
