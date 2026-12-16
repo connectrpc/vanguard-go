@@ -703,13 +703,13 @@ func TestTranscoder_Errors(t *testing.T) {
 			expectedCode:  http.StatusUnsupportedMediaType,
 		},
 		{
-			name:          "rest, route not found",
+			name:          "rest, unknown verb falls back to path value",
 			requestURL:    "/foo/bar/baz:buzz",
 			requestMethod: "PUT",
 			requestHeaders: map[string][]string{
 				"Content-Type": {"application/json"},
 			},
-			expectedCode: http.StatusNotFound,
+			expectedCode: http.StatusMethodNotAllowed,
 		},
 		{
 			name:          "connect stream, method not found",

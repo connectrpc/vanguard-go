@@ -132,14 +132,21 @@ func (t *routeTrie) match(uriPath, httpMethod string) (*routeTarget, []routeTarg
 
 	path := strings.Split(uriPath, "/")
 	var verb string
-	if len(path) > 0 {
-		lastElement := path[len(path)-1]
-		if pos := strings.IndexRune(lastElement, ':'); pos >= 0 {
-			path[len(path)-1] = lastElement[:pos]
-			verb = lastElement[pos+1:]
-		}
+	lastElement := path[len(path)-1]
+	// Verbs cannot contain a colon, so the verb follows the last one.
+	if pos := strings.LastIndexByte(lastElement, ':'); pos >= 0 {
+		path[len(path)-1] = lastElement[:pos]
+		verb = lastElement[pos+1:]
 	}
 	target, methods := t.findTarget(path, verb, httpMethod)
+	if target == nil && verb != "" {
+		// No route has this verb, so the colon may belong to the final
+		// segment's value instead, such as "/objects/my:id".
+		path[len(path)-1] = lastElement
+		if fallback, fallbackMethods := t.findTarget(path, "", httpMethod); fallback != nil || methods == nil {
+			target, methods = fallback, fallbackMethods
+		}
+	}
 	if target == nil {
 		return nil, nil, methods
 	}
