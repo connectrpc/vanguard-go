@@ -19,7 +19,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -165,7 +167,7 @@ func (r restClientProtocol) prepareUnmarshalledRequest(op *operation, src []byte
 
 	// And finally from the query string:
 	discardUnknownQueryParams := op.methodConf.restUnmarshalOptions.DiscardUnknownQueryParams
-	for fieldPath, values := range op.queryValues() {
+	for fieldPath, value := range queryValues(op.rawQuery) {
 		fields, err := resolvePathToFieldDescriptors(
 			msg.Descriptor(), fieldPath, true,
 		)
@@ -178,13 +180,35 @@ func (r restClientProtocol) prepareUnmarshalledRequest(op *operation, src []byte
 		if op.restTarget.bindsPath(fields) {
 			return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("query parameter %q: bound by the path", fieldPath))
 		}
-		for _, value := range values {
-			if err := setParameter(msg, fields, value); err != nil {
-				return err
-			}
+		if err := setParameter(msg, fields, value); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// queryValues yields the unescaped key and value pairs of a raw query in
+// order, skipping the pairs [url.ParseQuery] rejects.
+func queryValues(rawQuery string) iter.Seq2[string, string] {
+	return func(yield func(string, string) bool) {
+		for pair := range strings.SplitSeq(rawQuery, "&") {
+			if pair == "" || strings.Contains(pair, ";") {
+				continue
+			}
+			key, value, _ := strings.Cut(pair, "=")
+			key, err := url.QueryUnescape(key)
+			if err != nil {
+				continue
+			}
+			value, err = url.QueryUnescape(value)
+			if err != nil {
+				continue
+			}
+			if !yield(key, value) {
+				return
+			}
+		}
+	}
 }
 
 func (r restClientProtocol) prepareUnmarshalledRequestFromBody(op *operation, src []byte, target proto.Message) error {

@@ -349,6 +349,7 @@ type operation struct {
 	compressors compressionMap
 
 	queryVars       url.Values
+	rawQuery        string
 	originalHeaders http.Header
 	reqContentType  string      // original content-type in incoming request headers
 	rspContentType  string      // original content-type in outgoing response headers
@@ -379,6 +380,7 @@ type operation struct {
 }
 
 func (o *operation) validate(transcoder *Transcoder) error {
+	o.rawQuery = o.request.URL.RawQuery
 	// Identify the protocol.
 	clientProtoHandler, queryVars := classifyRequest(o.request)
 	if clientProtoHandler == nil {
