@@ -490,6 +490,46 @@ func TestMux_RESTxRPC(t *testing.T) {
 			},
 		},
 	}, {
+		name: "GetCheckout-QueryBoundByPath",
+		input: input{
+			method: http.MethodGet,
+			path:   "/v2/checkouts/1",
+			values: url.Values{"id": []string{"2"}},
+		},
+		stream: testStream{
+			method: testv1connect.LibraryServiceGetCheckoutProcedure,
+			msgs:   []testMsg{},
+		},
+		output: output{
+			code: http.StatusBadRequest,
+			body: &status.Status{
+				Code:    int32(connect.CodeInvalidArgument),
+				Message: "query parameter \"id\": bound by the path",
+			},
+		},
+	}, {
+		name: "UpdateBook-NameInPathAndBody",
+		input: input{
+			method: http.MethodPatch,
+			path:   "/v1/shelves/1/books/1",
+			body:   &testv1.Book{Name: "shelves/1/books/1", Title: "t"},
+		},
+		stream: testStream{
+			method: testv1connect.LibraryServiceUpdateBookProcedure,
+			msgs: []testMsg{
+				{in: &testMsgIn{
+					msg: &testv1.UpdateBookRequest{Book: &testv1.Book{Name: "shelves/1/books/1", Title: "t"}},
+				}},
+				{out: &testMsgOut{
+					msg: &testv1.Book{Name: "shelves/1/books/1", Title: "t"},
+				}},
+			},
+		},
+		output: output{
+			code: http.StatusOK,
+			body: &testv1.Book{Name: "shelves/1/books/1", Title: "t"},
+		},
+	}, {
 		name: "Index",
 		input: input{
 			method: http.MethodGet,

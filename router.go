@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"google.golang.org/genproto/googleapis/api/annotations"
@@ -310,6 +311,17 @@ func makeTarget(
 		responseBodyFields:    responseBodyFields,
 		vars:                  routeTargetVars,
 	}, nil
+}
+
+// bindsPath reports whether fields overlaps a path variable's field path.
+func (t *routeTarget) bindsPath(fields []protoreflect.FieldDescriptor) bool {
+	for _, variable := range t.vars {
+		n := min(len(fields), len(variable.fields))
+		if slices.Equal(fields[:n], variable.fields[:n]) {
+			return true
+		}
+	}
+	return false
 }
 
 type routeTargetVar struct {

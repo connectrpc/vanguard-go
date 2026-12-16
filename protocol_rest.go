@@ -175,6 +175,9 @@ func (r restClientProtocol) prepareUnmarshalledRequest(op *operation, src []byte
 			}
 			return err
 		}
+		if op.restTarget.bindsPath(fields) {
+			return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("query parameter %q: bound by the path", fieldPath))
+		}
 		for _, value := range values {
 			if err := setParameter(msg, fields, value); err != nil {
 				return err
