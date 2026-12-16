@@ -191,10 +191,28 @@ func unmarshalFieldWKT(msg protoreflect.Message, field protoreflect.FieldDescrip
 		}
 		value.Message().Set(subField, subValue)
 		return value, nil
-	case "Timestamp", "Duration", "BytesValue", "StringValue", "FieldMask":
+	case "FieldMask":
+		if string(data) == fieldMaskWildcard {
+			value := msg.NewField(field)
+			mask := value.Message()
+			paths := mask.Mutable(mask.Descriptor().Fields().ByName("paths")).List()
+			paths.Append(protoreflect.ValueOfString(fieldMaskWildcard))
+			return value, nil
+		}
+		data = quote(data)
+	case "Timestamp", "Duration", "BytesValue", "StringValue":
 		data = quote(data)
 	}
 	return unmarshalFieldMessage(msg, field, data)
+}
+
+// fieldMaskWildcard is the path for a full replacement. The protojson
+// mapping of FieldMask rejects it, because "*" is not a valid field name.
+const fieldMaskWildcard = "*"
+
+func isFieldMaskWildcard(mask protoreflect.Message) bool {
+	paths := mask.Get(mask.Descriptor().Fields().ByName("paths")).List()
+	return paths.Len() == 1 && paths.Get(0).String() == fieldMaskWildcard
 }
 
 func unmarshalFieldMessage(msg protoreflect.Message, field protoreflect.FieldDescriptor, data []byte) (protoreflect.Value, error) {
@@ -319,6 +337,10 @@ func marshalFieldWKT(field protoreflect.FieldDescriptor, value protoreflect.Valu
 		field := field.Message().Fields().ByName("value")
 		value := value.Message().Get(field)
 		return marshalFieldValue(field, value)
+	case "FieldMask":
+		if isFieldMaskWildcard(value.Message()) {
+			return []byte(fieldMaskWildcard), nil
+		}
 	}
 	data, err := protojson.Marshal(value.Message().Interface())
 	if err != nil {
