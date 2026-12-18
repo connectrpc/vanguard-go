@@ -103,7 +103,7 @@ func forward(
 	spec connect.Spec,
 	requestType, responseType protoreflect.MessageType,
 	downstream connect.ServerStream,
-) (retErr error) {
+) error {
 	info, _ := connect.CallInfoForServerContext(ctx)
 	upstreamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -115,11 +115,15 @@ func forward(
 	if err != nil {
 		return forwardError(err)
 	}
-	defer func() { retErr = errors.Join(retErr, upstream.Close()) }()
-
+	// forwardRequests can outlive forward while it waits on the downstream
+	// body. Close upstream once both end.
+	received := make(chan struct{})
+	defer close(received)
 	sent := make(chan error, 1)
 	go func() {
 		sent <- forwardRequests(downstream, upstream, requestType, cancel)
+		<-received
+		_ = upstream.Close()
 	}()
 	err = forwardResponses(upstream, downstream, responseType, info, upstreamInfo)
 	select {
