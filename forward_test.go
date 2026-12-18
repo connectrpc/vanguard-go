@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"connectrpc.com/connect/v2"
@@ -334,6 +335,58 @@ func TestForwardService_RESTUpstream(t *testing.T) {
 	})
 }
 
+func TestForward_UpstreamClosedAfterRequestPump(t *testing.T) {
+	t.Parallel()
+
+	upstream := &fakeUpstream{
+		closed:  make(chan bool, 1),
+		send:    func() error { return nil },
+		receive: func() error { return connect.NewError(connect.CodePermissionDenied, "rejected") },
+	}
+	server := connect.NewServer()
+	server.Register(Forward(connect.NewClient(upstream), methodDesc(t, "vanguard.test.v1.ContentService.Upload")))
+	mux := http.NewServeMux()
+	require.NoError(t, Mount(mux, server))
+
+	body, upload := io.Pipe()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/file.bin:upload", body)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	require.NoError(t, upload.Close())
+	assert.True(t, <-upstream.closed)
+}
+
+func TestForward_CallerCancelledDuringSend(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	returned := make(chan struct{})
+	upstream := &fakeUpstream{
+		closed: make(chan bool, 1),
+		send: func() error {
+			cancel()
+			<-returned
+			return ctx.Err()
+		},
+		receive: func() error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	}
+	server := connect.NewServer()
+	server.Register(Forward(connect.NewClient(upstream), methodDesc(t, "vanguard.test.v1.LibraryService.GetBook")))
+	mux := http.NewServeMux()
+	require.NoError(t, Mount(mux, server))
+
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/shelves/1/books/1", nil)
+	mux.ServeHTTP(httptest.NewRecorder(), req)
+	close(returned)
+	assert.True(t, <-upstream.closed)
+}
+
 type forwardBackend struct {
 	testv1connect.UnimplementedLibraryServiceHandler
 
@@ -380,4 +433,34 @@ func newHTTP2Server(t *testing.T, handler http.Handler) *httptest.Server {
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+type fakeUpstream struct {
+	send, receive func() error
+	sendDone      atomic.Bool
+	closed        chan bool
+}
+
+func (u *fakeUpstream) NewClientStream(context.Context, connect.Spec) (connect.ClientStream, error) {
+	return u, nil
+}
+
+func (u *fakeUpstream) SendHeaders() error { return nil }
+
+func (u *fakeUpstream) Send(any) error {
+	err := u.send()
+	u.sendDone.Store(err != nil)
+	return err
+}
+
+func (u *fakeUpstream) CloseSend() error {
+	u.sendDone.Store(true)
+	return nil
+}
+
+func (u *fakeUpstream) Receive(any) error { return u.receive() }
+
+func (u *fakeUpstream) Close() error {
+	u.closed <- u.sendDone.Load()
+	return nil
 }
