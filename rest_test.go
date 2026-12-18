@@ -15,6 +15,7 @@
 package vanguard
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -1352,6 +1353,55 @@ func TestMount_ReturnsWhileUploadStalls(t *testing.T) {
 	case <-returned:
 	case <-time.After(5 * time.Second):
 		t.Fatal("handler blocked behind the stalled upload")
+	}
+}
+
+func TestMount_EarlyReplyOverHTTP1(t *testing.T) {
+	t.Parallel()
+
+	reject := func(context.Context, connect.Spec, connect.ServerStream) error {
+		return connect.NewError(connect.CodePermissionDenied, "rejected early")
+	}
+	rejectWhileReading := func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+		reading := make(chan struct{})
+		go func() {
+			close(reading)
+			for {
+				if err := stream.Receive(&testv1.UploadRequest{}); err != nil {
+					return
+				}
+			}
+		}()
+		<-reading
+		return connect.NewError(connect.CodePermissionDenied, "rejected early")
+	}
+	for _, testCase := range []struct {
+		name  string
+		serve connect.ServerFunc
+	}{
+		{name: "unread", serve: reject},
+		{name: "reading", serve: rejectWhileReading},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			handler := mountTestHandler(t, methodSpec(methodDesc(t, "vanguard.test.v1.ContentService.Upload")), testCase.serve)
+			server := httptest.NewServer(handler)
+			t.Cleanup(server.Close)
+
+			partial := bytes.Repeat([]byte("x"), 3*bodyChunkSize/2)
+			conn, err := net.Dial("tcp", server.Listener.Addr().String())
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.Close() })
+			_, err = fmt.Fprintf(conn, "POST /file.bin:upload HTTP/1.1\r\nHost: test\r\n"+
+				"Content-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n",
+				len(partial), partial)
+			require.NoError(t, err)
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+			rsp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			require.NoError(t, err, "early reply was not delivered while the upload was incomplete")
+			_ = rsp.Body.Close()
+			assert.Equal(t, http.StatusForbidden, rsp.StatusCode)
+		})
 	}
 }
 

@@ -272,6 +272,11 @@ func (h *restHandler) ServeHTTP(responseWriter http.ResponseWriter, request *htt
 	request.Pattern = target.pattern
 	method := target.method
 	ctx := request.Context()
+	if method.spec.StreamType&connect.StreamTypeClient != 0 && request.ProtoMajor < 2 {
+		// By default net/http reads the rest of an HTTP/1 request body
+		// before it writes the reply.
+		_ = http.NewResponseController(responseWriter).EnableFullDuplex()
+	}
 
 	requestCompressor, responseCompressor, err := h.compressors.negotiate(
 		request.Header.Get("Content-Encoding"), request.Header.Get("Accept-Encoding"))
