@@ -22,6 +22,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"connectrpc.com/connect/v2"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -337,11 +338,18 @@ func isJSONNumber(data string) bool {
 	return data == ""
 }
 
+// quote returns raw as a JSON string, unless it already is one.
 func quote(raw []byte) []byte {
-	if len(raw) == 0 || raw[0] != '"' || !json.Valid(raw) {
-		raw = strconv.AppendQuote(raw[:0], string(raw))
+	if len(raw) > 0 && raw[0] == '"' && json.Valid(raw) {
+		return raw
 	}
-	return raw
+	// Don't use strconv.Quote. It escapes the characters it considers not
+	// printable with Go syntax, like \x7f or \U000e0067, which is not valid JSON.
+	quoted, err := json.Marshal(string(raw))
+	if err != nil || !utf8.Valid(raw) {
+		return raw // protojson reports the invalid value.
+	}
+	return quoted
 }
 func unquote(raw []byte) ([]byte, error) {
 	value, err := strconv.Unquote(string(raw))
