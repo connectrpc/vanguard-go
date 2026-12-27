@@ -349,6 +349,20 @@ func TestSetParameter(t *testing.T) {
 			StringValueWrapper: &wrapperspb.StringValue{Value: "hello world"},
 		},
 	}, {
+		// Characters that Go and JSON escape differently.
+		fields: "string_value_wrapper",
+		value:  "\a\v\x00\x7f\U0001F3F4\U000E0067\U000E0062\U000E007F <&>",
+		want: &testv1.ParameterValues{
+			StringValueWrapper: &wrapperspb.StringValue{
+				Value: "\a\v\x00\x7f\U0001F3F4\U000E0067\U000E0062\U000E007F <&>",
+			},
+		},
+	}, {
+		fields:  "string_value_wrapper",
+		value:   "\xff",
+		wantErr: "invalid_argument: invalid parameter \"string_value_wrapper\" value for type \"message\": \xff",
+		want:    &testv1.ParameterValues{},
+	}, {
 		fields: "string_value_wrapper",
 		value:  "\"",
 		want: &testv1.ParameterValues{
